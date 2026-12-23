@@ -15,11 +15,28 @@
 #ifndef SHADERC_SHADERC_HPP_
 #define SHADERC_SHADERC_HPP_
 
+#include <cstddef>
 #include <memory>
 #include <string>
+#include <utility>
+#include <variant>
 #include <vector>
 
 #include "shaderc.h"
+
+#if defined(__clang__) || defined(__GNUC__)
+#define SHADERC_PUSH_DEPRECATED_WARNING \
+  _Pragma("GCC diagnostic push")        \
+      _Pragma("GCC diagnostic ignored \"-Wdeprecated-declarations\"")
+#define SHADERC_POP_DEPRECATED_WARNING _Pragma("GCC diagnostic pop")
+#elif defined(_MSC_VER)
+#define SHADERC_PUSH_DEPRECATED_WARNING \
+  __pragma(warning(push)) __pragma(warning(disable : 4996))
+#define SHADERC_POP_DEPRECATED_WARNING __pragma(warning(pop))
+#else
+#define SHADERC_PUSH_DEPRECATED_WARNING
+#define SHADERC_POP_DEPRECATED_WARNING
+#endif
 
 namespace shaderc {
 // A CompilationResult contains the compiler output, compilation status,
@@ -139,15 +156,108 @@ using PreprocessedSourceCompilationResult = CompilationResult<char>;
 // Contains any options that can have default values for a compilation.
 class CompileOptions {
  public:
-  CompileOptions() { options_ = shaderc_compile_options_initialize(); }
-  ~CompileOptions() { shaderc_compile_options_release(options_); }
-  CompileOptions(const CompileOptions& other) {
-    options_ = shaderc_compile_options_clone(other.options_);
+  // A C++ version of the libshaderc includer interface that supports cloning
+  // when a CompileOptions object is copied.
+  class CloneableIncluderInterface {
+   public:
+    // Handles shaderc_include_resolver_fn callbacks.
+    virtual shaderc_include_result* GetInclude(const char* requested_source,
+                                               shaderc_include_type type,
+                                               const char* requesting_source,
+                                               size_t include_depth) = 0;
+
+    // Handles shaderc_include_result_release_fn callbacks.
+    virtual void ReleaseInclude(shaderc_include_result* data) = 0;
+
+    // Returns a deep copy of this includer for use by a copied CompileOptions.
+    // Returning nullptr leaves the copied CompileOptions without an includer.
+    virtual std::unique_ptr<CloneableIncluderInterface> Clone() const = 0;
+
+    virtual ~CloneableIncluderInterface() = default;
+  };
+
+  // Deprecated C++ version of the libshaderc includer interface.
+  // Prefer CloneableIncluderInterface, which can be safely cloned when copying
+  // CompileOptions.
+  class [[deprecated("use CloneableIncluderInterface instead")]]
+  IncluderInterface {
+   public:
+    // Handles shaderc_include_resolver_fn callbacks.
+    virtual shaderc_include_result* GetInclude(const char* requested_source,
+                                               shaderc_include_type type,
+                                               const char* requesting_source,
+                                               size_t include_depth) = 0;
+
+    // Handles shaderc_include_result_release_fn callbacks.
+    virtual void ReleaseInclude(shaderc_include_result* data) = 0;
+
+    virtual ~IncluderInterface() = default;
+  };
+
+  CompileOptions() : options_(shaderc_compile_options_initialize()) {}
+
+  // Copies all options.  If |other| holds a CloneableIncluderInterface, it is
+  // cloned via Clone().  If |other| holds a deprecated IncluderInterface, the
+  // legacy shallow-copy behavior is retained: the copied options reference
+  // |other|'s includer without taking ownership of it.
+  CompileOptions(const CompileOptions& other) : options_(nullptr) {
+    *this = other;
   }
-  CompileOptions(CompileOptions&& other) {
-    options_ = other.options_;
+
+  // Copies all options.  If |other| holds a CloneableIncluderInterface, it is
+  // cloned via Clone().  If |other| holds a deprecated IncluderInterface, the
+  // legacy shallow-copy behavior is retained: the copied options reference
+  // |other|'s includer without taking ownership of it.
+  CompileOptions& operator=(const CompileOptions& other) {
+    if (this != &other) {
+      std::unique_ptr<CloneableIncluderInterface> cloned_includer;
+      bool has_cloneable_includer = false;
+      if (const auto* cloneable =
+              std::get_if<std::unique_ptr<CloneableIncluderInterface>>(
+                  &other.includer_)) {
+        has_cloneable_includer = true;
+        if (*cloneable) {
+          cloned_includer = (*cloneable)->Clone();
+        }
+      }
+      shaderc_compile_options_t cloned_options =
+          shaderc_compile_options_clone(other.options_);
+
+      if (options_) {
+        shaderc_compile_options_release(options_);
+      }
+      options_ = cloned_options;
+      if (has_cloneable_includer) {
+        SetIncluder(std::move(cloned_includer));
+      } else {
+        includer_ = std::monostate{};
+      }
+    }
+    return *this;
+  }
+
+  // Moves all options, including the includer.
+  CompileOptions(CompileOptions&& other) noexcept
+      : options_(other.options_), includer_(std::move(other.includer_)) {
     other.options_ = nullptr;
+    other.includer_ = std::monostate{};
   }
+
+  // Moves all options, including the includer.
+  CompileOptions& operator=(CompileOptions&& other) noexcept {
+    if (this != &other) {
+      if (options_) {
+        shaderc_compile_options_release(options_);
+      }
+      options_ = other.options_;
+      other.options_ = nullptr;
+      includer_ = std::move(other.includer_);
+      other.includer_ = std::monostate{};
+    }
+    return *this;
+  }
+
+  ~CompileOptions() { shaderc_compile_options_release(options_); }
 
   // Adds a predefined macro to the compilation options. It behaves the same as
   // shaderc_compile_options_add_macro_definition in shaderc.h.
@@ -188,41 +298,44 @@ class CompileOptions {
     shaderc_compile_options_set_optimization_level(options_, level);
   }
 
-  // A C++ version of the libshaderc includer interface.
-  class IncluderInterface {
-   public:
-    // Handles shaderc_include_resolver_fn callbacks.
-    virtual shaderc_include_result* GetInclude(const char* requested_source,
-                                               shaderc_include_type type,
-                                               const char* requesting_source,
-                                               size_t include_depth) = 0;
-
-    // Handles shaderc_include_result_release_fn callbacks.
-    virtual void ReleaseInclude(shaderc_include_result* data) = 0;
-
-    virtual ~IncluderInterface() = default;
-  };
-
   // Sets the includer instance for libshaderc to call during compilation, as
   // described in shaderc_compile_options_set_include_callbacks().  Callbacks
-  // are routed to this includer's methods.
-  void SetIncluder(std::unique_ptr<IncluderInterface>&& includer) {
+  // are routed to this includer's methods.  Replaces any previously set
+  // includer.  When this CompileOptions is copied, the includer is cloned via
+  // CloneableIncluderInterface::Clone().  When this CompileOptions is moved,
+  // ownership of the includer is transferred.
+  void SetIncluder(std::unique_ptr<CloneableIncluderInterface> includer) {
+    if (!includer) {
+      SetIncluder(nullptr);
+      return;
+    }
+    SetIncludeCallbacks(includer.get());
     includer_ = std::move(includer);
-    shaderc_compile_options_set_include_callbacks(
-        options_,
-        [](void* user_data, const char* requested_source, int type,
-           const char* requesting_source, size_t include_depth) {
-          auto* sub_includer = static_cast<IncluderInterface*>(user_data);
-          return sub_includer->GetInclude(
-              requested_source, static_cast<shaderc_include_type>(type),
-              requesting_source, include_depth);
-        },
-        [](void* user_data, shaderc_include_result* include_result) {
-          auto* sub_includer = static_cast<IncluderInterface*>(user_data);
-          return sub_includer->ReleaseInclude(include_result);
-        },
-        includer_.get());
   }
+
+  // Clears any previously set includer.
+  void SetIncluder(std::nullptr_t) {
+    ClearIncludeCallbacks();
+    includer_ = std::monostate{};
+  }
+
+  // Sets a deprecated includer instance for libshaderc to call during
+  // compilation, as described in
+  // shaderc_compile_options_set_include_callbacks().  Callbacks are routed to
+  // this includer's methods.  Replaces any previously set includer.
+  // Deprecated: prefer CloneableIncluderInterface so copies of CompileOptions
+  // own an independent clone of the includer.
+  SHADERC_PUSH_DEPRECATED_WARNING
+  [[deprecated("Use CloneableIncluderInterface instead.")]]
+  void SetIncluder(std::unique_ptr<IncluderInterface>&& includer) {
+    if (!includer) {
+      SetIncluder(nullptr);
+      return;
+    }
+    SetIncludeCallbacks(includer.get());
+    includer_ = std::move(includer);
+  }
+  SHADERC_POP_DEPRECATED_WARNING
 
   // Forces the GLSL language version and profile to a given pair. The version
   // number is the same as would appear in the #version annotation in the
@@ -388,9 +501,40 @@ class CompileOptions {
   }
 
  private:
-  CompileOptions& operator=(const CompileOptions& other) = delete;
+  void ClearIncludeCallbacks() noexcept {
+    if (options_) {
+      shaderc_compile_options_set_include_callbacks(options_, nullptr, nullptr,
+                                                    nullptr);
+    }
+  }
+
+  template <typename IncluderT>
+  void SetIncludeCallbacks(IncluderT* includer) noexcept {
+    if (!options_) {
+      return;
+    }
+    shaderc_compile_options_set_include_callbacks(
+        options_,
+        [](void* user_data, const char* requested_source, int type,
+           const char* requesting_source, size_t include_depth) {
+          auto* sub_includer = static_cast<IncluderT*>(user_data);
+          return sub_includer->GetInclude(
+              requested_source, static_cast<shaderc_include_type>(type),
+              requesting_source, include_depth);
+        },
+        [](void* user_data, shaderc_include_result* include_result) {
+          auto* sub_includer = static_cast<IncluderT*>(user_data);
+          return sub_includer->ReleaseInclude(include_result);
+        },
+        includer);
+  }
+
   shaderc_compile_options_t options_;
-  std::unique_ptr<IncluderInterface> includer_;
+  SHADERC_PUSH_DEPRECATED_WARNING
+  std::variant<std::monostate, std::unique_ptr<IncluderInterface>,
+               std::unique_ptr<CloneableIncluderInterface>>
+      includer_;
+  SHADERC_POP_DEPRECATED_WARNING
 
   friend class Compiler;
 };
@@ -630,5 +774,8 @@ class Compiler {
   shaderc_compiler_t compiler_;
 };
 }  // namespace shaderc
+
+#undef SHADERC_PUSH_DEPRECATED_WARNING
+#undef SHADERC_POP_DEPRECATED_WARNING
 
 #endif  // SHADERC_SHADERC_HPP_

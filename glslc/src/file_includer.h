@@ -15,13 +15,13 @@
 #ifndef GLSLC_FILE_INCLUDER_H_
 #define GLSLC_FILE_INCLUDER_H_
 
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
-#include <unordered_set>
 
 #include "libshaderc_util/file_finder.h"
 #include "shaderc/shaderc.hpp"
@@ -34,7 +34,8 @@ namespace glslc {
 // be opened, the full path field of in the response will point to an empty
 // string, and error message will be passed to the content field.
 // This class provides the basic thread-safety guarantee.
-class FileIncluder : public shaderc::CompileOptions::IncluderInterface {
+class FileIncluder
+    : public shaderc::CompileOptions::CloneableIncluderInterface {
  public:
   explicit FileIncluder(const shaderc_util::FileFinder* file_finder)
       : file_finder_(*file_finder) {}
@@ -50,6 +51,10 @@ class FileIncluder : public shaderc::CompileOptions::IncluderInterface {
                                      size_t include_depth) override;
   // Releases an include result.
   void ReleaseInclude(shaderc_include_result* include_result) override;
+
+  // Returns a deep copy of this includer.
+  std::unique_ptr<shaderc::CompileOptions::CloneableIncluderInterface> Clone()
+      const override;
 
   // Returns a reference to the member storing the set of included files.
   const std::unordered_set<std::string>& file_path_trace() const {

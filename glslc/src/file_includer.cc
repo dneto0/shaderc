@@ -63,4 +63,11 @@ void FileIncluder::ReleaseInclude(shaderc_include_result* include_result) {
   delete include_result;
 }
 
+std::unique_ptr<shaderc::CompileOptions::CloneableIncluderInterface>
+FileIncluder::Clone() const {
+  auto cloned = std::make_unique<FileIncluder>(&file_finder_);
+  cloned->included_files_ = included_files_;
+  return cloned;
+}
+
 }  // namespace glslc
